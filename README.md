@@ -1,70 +1,69 @@
-# 欧加 MTK 设备伪回锁后系统内无法写分区：根因与 LK 补丁方案
+# 欧加 MTK 伪回锁「分区写保护」破局：从硬件级 I/O 报错到 4 字节 LK 补丁
 
-> **⚠️ 免责声明（务必先读）**
+> **🚨 醒目免责声明（玩火前必读）**
 >
-> 本文档仅供**学习、研究与个人设备维护**参考。修改 bootloader（LK）属于**高风险操作**，可能导致设备**永久变砖**、无法开机、丢失全部数据、失去保修。请务必先完整备份、确认理解每一步、并具备 EDL/BROM 救砖能力。
->
-> **作者不对任何因使用本文档造成的设备损坏、数据丢失、经济损失或法律问题承担责任。下载、刷写或参考本文档即表示你已知悉并自行承担全部风险。**
->
-> 修改 bootloader 亦可能违反厂商服务条款及部分地区法律法规，请自行评估合规性。请仅在**你本人拥有**的设备上操作。
+> 修改 Bootloader (LK) 属于**极高危操作**！一个字节填错，你的爱机就会变成一块精美的**半导体砖头**。
+> - 请确保你手里有对应机型的 **BROM / EDL 救砖手段与可用 DA**。
+> - 动工前请务必**全盘备份**。
+> - 本项目仅供底层逆向、内核研究与个人设备折腾参考，作者不为任何炸机、丢数据、失去保修或法律后果背锅。玩机有风险，下手需谨慎！
 
-## 适用范围
+---
 
-- **仅在一台设备上实测通过**：OPPO / OnePlus 系 MTK 机型，SoC **mt6993**，设备代号 `OP64D7L1`，Android 17 / SDK 37，内核 6.12 GKI。
-- **其他机型与固件版本不保证适用。** LK 布局、函数偏移、甚至写保护实现都可能不同。本文给出的偏移只对上述版本有效，移植方法见文末。
+## 🎯 遇上了什么鬼？
 
-## 问题现象
-
-设备处于"伪回锁"状态（锁标志被伪造为 locked，但 bootloader 实际已解锁）时，系统内 root（KernelSU）无法写入 boot 类分区：
+给欧加（OPPO / OnePlus）天玑机型折腾了「伪回锁」（欺骗系统处于 Locked 状态，但底层其实解锁了）后，明明手里握着 KernelSU 的最高 root 权限，想直接 `dd` 刷个 boot 分区却当场翻车：
 
 ```sh
+# 满心欢喜以为能直刷...
 dd if=some.img of=/dev/block/by-name/vendor_boot_b bs=1M
+# 结果当头一棒：
 # dd: /dev/block/by-name/vendor_boot_b: write error: Remote I/O error
 ```
 
-可排除的常见原因：
+### 排除一圈常规嫌疑
 
 | 嫌疑 | 排除依据 |
-| --- | --- |
-| SELinux | 无任何 `avc: denied`，错误码是 `EIO` 而非 `EACCES` |
-| 内核 block 层只读 | `/sys/block/sdc/sdcXX/ro` 为 `0` |
-| DAC 权限 | 节点 `brw------- root:root`，root 可打开，读 300MB/s 正常 |
-| dd 程序问题 | root 下 `dd` 读完全正常 |
-| 文件系统只读 | 直写块设备，与挂载无关 |
+| :--- | :--- |
+| SELinux 拦截 | 翻遍日志一条 `avc: denied` 都没有，报的是 `EIO`（输入输出错误），不是 `EACCES`（权限拒绝） |
+| Block 层被置只读 | `/sys/block/sdc/sdcXX/ro` 明晃晃写着 `0` |
+| 文件节点权限 | `brw------- root:root`，root 读取跑到 300MB/s，唯独写不进去 |
+| 文件系统只读 | 直接写块设备，跟挂载状态无关 |
 
-## 根因：UFS 固件级写保护
+---
 
-内核日志给出决定性证据：
+## 🔬 真相大白：UFS 固件级写保护
 
-```
-sd 0:0:0:2: [sdc] Sense Key : 0x7 [current]     ← DATA PROTECT
-sd 0:0:0:2: [sdc] ASC=0x27 ASCQ=0x1             ← WRITE PROTECTED
-sd 0:0:0:2: [sdc] CDB: opcode=0x2a ...          ← WRITE(10)
+最后在内核 `dmesg` 里抓到了现行：
+
+```text
+sd 0:0:0:2: [sdc] Sense Key : 0x7 [current]     ← 💥 DATA PROTECT
+sd 0:0:0:2: [sdc] ASC=0x27 ASCQ=0x1             ← 🔒 WRITE PROTECTED
+sd 0:0:0:2: [sdc] CDB: opcode=0x2a ...          ← SCSI WRITE(10) 指令被拒
 critical target error, dev sdc, sector 5285888 op 0x1:(WRITE)
 ```
 
 `sector 5285888` 正是 `vendor_boot_b` 的起始扇区，`sector 5154816` 正是 `boot_b` 的起始扇区。
 
-**保护范围**（实测）：
+**幕后黑手：** MTK 的 Little Kernel (LK) 在引导进入 Android 之前，偷偷执行了 `sec_write_protect_flow()`，直接给当前活跃槽位（Boot LU）下发了 **UFS 硬件级写保护**。Fastboot 和 Recovery 模式不走这段流程，所以不受影响。
 
-| 分区 | 槽位 | 写入 |
-| --- | --- | --- |
-| `vendor_boot_a` / `boot_a` / `lk_a` | 非当前 | ✅ 可写 |
-| `vendor_boot_b` / `boot_b` / `lk_b` | **当前** | ❌ EIO |
-| `misc` | 共享 | ✅ 可写 |
+| 分区状态 | 写入表现 |
+| :--- | :--- |
+| **当前槽位**（`boot_b` / `vendor_boot_b` / `lk_b`） | ❌ **EIO 报错（被硬件写保护锁死）** |
+| **非当前槽位**（`boot_a` / `vendor_boot_a` / `lk_a`） | ✅ 正常可写 |
+| **共享分区**（`misc` 等） | ✅ 正常可写 |
 
-**写入方**：MTK LK 在拉起 Android 前，调用 `sec_write_protect_flow()` 对当前 Boot LU 下发 UFS 写保护命令。fastboot 与 recovery 环境不经过该流程，因此可以正常刷写。
+---
 
-## 定位方法
+## 🛠️ 拆弹过程：手撕 LK 逆向定位
 
-### 1. 提取 LK
+### 1. 提取 LK 镜像
 
 ```sh
 adb shell su -c "dd if=/dev/block/by-name/lk_b of=/sdcard/lk_b.img"
 adb pull /sdcard/lk_b.img
 ```
 
-### 2. 找字符串
+### 2. 顺藤摸瓜找字符串
 
 ```sh
 strings -a -t x lk_b.img | grep -iE "write.?protect|bypass|Part_WP"
@@ -73,52 +72,57 @@ strings -a -t x lk_b.img | grep -iE "write.?protect|bypass|Part_WP"
 关键命中：
 
 ```
-12975e [SEC] Bypass Write Protect!
-10f2f8 set_write_protect
-130fdf sec_write_protect_flow
-11011c [Part_WP]Input name is NULL
+12975e  [SEC] Bypass Write Protect!
+10f2f8  set_write_protect
+130fdf  sec_write_protect_flow
+11011c  [Part_WP]Input name is NULL
 ```
 
-### 3. 注意 MTK 头偏移
+> 💡 **踩坑注意（MTK Header 偏移）**
+> LK 文件偏移 0 处是 MTK header（magic `0x58881688`，name `lk`），**代码实际从 `0x200` 开始**。计算 ADRP 引用时必须减掉这个偏移，否则一条都匹配不上。这个偏移在不同机型上可能是 `0x100` / `0x180` / `0x400` 等，用脚本统计命中数试出来。
 
-LK 文件偏移 0 处是 MTK header（magic `0x58881688`，name `lk`），**代码实际从 `0x200` 开始**。计算 ADRP 引用时必须减去这个偏移，否则一条都匹配不上。
+### 3. ADRP+ADD 扫描定位引用代码
 
-### 4. ADRP+ADD 扫描定位引用代码
+见 `tools/locate_wp.py`。核心是解析 ARM64 的 `ADRP` + `ADD` 指令对，用 `(pc - hdr) & ~0xFFF + (imm << 12) + imm12 + hdr` 还原字符串地址。
 
-见 `tools/locate_wp.py`。核心是解析 ARM64 的 `ADRP`+`ADD` 指令对，用 `(pc - hdr) & ~0xFFF + (imm << 12) + imm12 + hdr` 还原字符串地址。
-
-### 5. 反汇编出闸门
+### 4. 破译控制闸门
 
 `sec_write_protect_flow` 位于 `0x0be694`：
 
-```
-0x0be6a8: cmp  w1, #2          ; 参数2 == 2 ?
-0x0be6ac: b.eq 0x0be6c4        ;   → bypass
+```asm
+0x0be6a8: cmp  w1, #2          ; 检查参数 2 是否为 2
+0x0be6ac: b.eq 0x0be6c4        ; 是 -> 直接跳往 Bypass
 0x0be6b0: and  w8, w0, #0xff
-0x0be6b4: cmp  w8, #4          ; 参数1低字节 == 4 ?
-0x0be6b8: b.eq 0x0be6c4        ;   → bypass
+0x0be6b4: cmp  w8, #4          ; 检查参数 1 低字节是否为 4
+0x0be6b8: b.eq 0x0be6c4        ; 是 -> 直接跳往 Bypass
 0x0be6bc: cmp  w8, #1
-0x0be6c0: b.ne 0x0be6e8        ; ← 唯一闸门：不满足则设写保护
-0x0be6c4: "[SEC] Bypass Write Protect!"   ; bypass 出口，返回 0
+0x0be6c0: b.ne 0x0be6e8        ; 👈 【核心闸门】：不满足条件就无情落入设锁逻辑
+0x0be6c4: "[SEC] Bypass Write Protect!"   ; Bypass 成功出口，返回 0
 ```
 
-**关键结论**：该函数全 LK 只有 1 个调用者（`0x015850`），其内部调用的分区保护函数 `0x042824` 有 5 个调用点，**全部在本函数体内**，且 `0x042824` 无其他外部调用者。也就是说设置写保护的通路只有这一条。
+**关键结论**：该函数在全 LK 里只有 1 个调用者（`0x015850`），它内部调用的分区保护函数 `0x042824` 有 5 个调用点，**全部在本函数体内**，且 `0x042824` 没有其他外部调用者。也就是说，设置写保护的通路只有这一条，堵住它就行。
 
-## 补丁
+---
 
-把唯一闸门 `b.ne` 改成 `nop`：
+## 💉 一针见血：4 字节 NOP 补丁
 
-| 文件偏移 | 原字节 | 新字节 | 含义 |
-| --- | --- | --- | --- |
-| `0x0be6c0` | `41 01 00 54` | `1f 20 03 d5` | `b.ne` → `nop` |
+既然只有 `0x0be6c0` 的 `b.ne` 在刁难我们，直接把它**无害化成 NOP**：
 
-修改后任何参数都会 fall through 到 `0x0be6c4` 的 bypass 出口，不再设置任何分区写保护。
+| 文件偏移 | 原始机器码 | 补丁机器码 | 修改效果 |
+| :--- | :--- | :--- | :--- |
+| `0x0be6c0` | `41 01 00 54`（`b.ne`） | `1f 20 03 d5`（`nop`） | **无条件滑入 Bypass 分支**，全部分区写保护彻底失效 |
 
-本机实测：`lk_a` 与 `lk_b` 内容完全相同，两侧都需打补丁。
+改完之后任何参数都会 fall through 到 `0x0be6c4` 的 bypass 出口，不再设置任何分区写保护。
 
-## 刷入
+> 📌 本机实测：`lk_a` 与 `lk_b` 内容完全相同，两侧都需打补丁。
 
-**注意**：LK 自身也在保护范围内，无法在系统内写入，必须通过 fastboot / recovery / EDL 刷入。
+---
+
+## 🚀 刷入与验证指南
+
+### 1. 刷写 LK
+
+LK 自身也在保护范围内，无法在系统内写入，必须通过 fastboot / recovery / EDL 刷入：
 
 ```sh
 adb reboot bootloader
@@ -126,47 +130,57 @@ fastboot flash lk_b lk_b_patched.img
 fastboot reboot
 ```
 
-更稳妥的做法（可回退）：
+> 🛡️ **优雅测试法（可回退，防翻车必看）**
+> 1. 先刷到**非当前槽**（当前是 B 就刷 `lk_a`）
+> 2. `fastboot --set-active=a` 切槽启动
+> 3. 进系统验证顺利后再刷另一个槽；若异常，`fastboot --set-active=b` 切回，原地满血复活
 
-1. 只刷非当前槽的 LK（如 `lk_a`）
-2. `fastboot --set-active=a` 切槽重启
-3. 验证当前槽可写；若异常，`fastboot --set-active=b` 切回
-
-## 验证
+### 2. 验证写入
 
 ```sh
-# 零净变化写入：读 4KB 再原样写回
-dd if=/dev/block/by-name/vendor_boot_b of=/tmp/a.bin bs=4096 count=1
-dd if=/tmp/a.bin of=/dev/block/by-name/vendor_boot_b bs=4096 count=1 oflag=direct
+# 读 4KB 出来，再直接写回去（零净变动验证）
+dd if=/dev/block/by-name/vendor_boot_b of=/tmp/test.bin bs=4096 count=1
+dd if=/tmp/test.bin of=/dev/block/by-name/vendor_boot_b bs=4096 count=1 oflag=direct
 sync
-dmesg | grep -i "critical target error"   # 应无输出
+
+# 检查内核日志：若空空如也，恭喜解除封印
+dmesg | grep -i "critical target error"
 ```
 
 更严格的做法是改一个字节后读回，确认内容真的变化，再写回原值并校验整分区 SHA-256。
 
-## 风险
+---
+
+## ⚠️ 风险清单
 
 1. **LK 是 bootloader，写错即变砖**，救砖需要 BROM/EDL 与对应 DA。
-2. 补丁绕过的是**整条分区写保护流程**，`boot` / `vendor_boot` / `system` / `vbmeta` 等会一并失去该层保护——这正是目的，但安全等级是下降的。
+2. 补丁绕过的是**整条分区写保护流程**，`boot` / `vendor_boot` / `system` / `vbmeta` 等会一并失去该层保护，这正是目的，但安全等级是下降的。
 3. 本补丁**不影响锁状态伪造逻辑**（伪回锁由另一段代码实现），只关闭写保护。
 4. 系统 OTA 可能覆盖 LK，升级后需重新打补丁。
 
-## 移植到其他机型
+---
 
-偏移、甚至寄存器分配都可能不同，但方法可复用：
+## 🧩 移植到其它 MTK 机型
 
-1. 提 LK，确认 MTK 头大小（常见 `0x100` / `0x200`，可试 `0` / `0x40` / `0x80` / `0x100` / `0x180` / `0x200` / `0x400` / `0x800` / `0x1000`，用脚本统计命中数）
+偏移、甚至寄存器分配都可能不同，但方法完全通用：
+
+1. 提取 LK，确认 MTK 头大小（常见 `0x100` / `0x200`，可试 `0` / `0x40` / `0x80` / `0x100` / `0x180` / `0x200` / `0x400` / `0x800` / `0x1000`，用脚本统计命中数）
 2. `strings` 找 `[SEC] Bypass Write Protect!` 或 `sec_write_protect_flow`
 3. 用 `tools/locate_wp.py` 定位引用点
 4. 反汇编找判断分支，确认修改后能落到 bypass 出口
 5. **先用非当前槽验证**，确认可回退再全量
 
-## 参考
+---
+
+## 📚 参考
 
 - AOSP / MTK LK 中 `platform/<soc>/write_protect.c` 的 `set_write_protect()` 与 `bypass_wp` 逻辑
 - ARM64 `ADRP` / `ADD(immediate)` 编码（ARM ARM）
 - UFS 写保护：Sense Key `0x7` / ASC `0x27`（WRITE PROTECTED）
 
-## 许可
+---
 
-文档采用 CC BY-NC-SA 4.0；脚本采用 MIT。
+## 📜 协议
+
+- 文档：[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+- 脚本工具：[MIT License](LICENSE)
